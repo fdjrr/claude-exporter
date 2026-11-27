@@ -1,0 +1,12 @@
+# Packaged extension
+*.zip
+*.xpi
+
+# Rendered test output (regenerate with `node tests/run.js`)
+tests/output.md
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
