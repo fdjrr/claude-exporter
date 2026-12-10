@@ -21,6 +21,16 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  /** Must match the `js` order in manifest.json's content_scripts block. */
+  const MODULES = [
+    'vendor/fflate.umd.js',
+    'export-core.js',
+    'extract.js',
+    'files.js',
+    'archive.js',
+    'content.js',
+  ];
+
   function setStatus(kind, message) {
     statusEl.className = `show ${kind}`;
     statusEl.textContent = message;
@@ -51,8 +61,11 @@
    * Return a claude.ai tab whose content script is alive, opening the URL in a
    * new tab when it isn't already open anywhere.
    *
-   * `active: false` is deliberate: making a new tab active closes the popup and
-   * its JS context with it, so the awaited export below would never finish.
+   * No tab is ever activated here. Activating a tab dismisses the popup in
+   * Chromium, taking this JS context and the pending `await` with it, so the
+   * export would silently never fire. A background tab runs the content
+   * script and its Blob download perfectly well — that is exactly how the
+   * paste-a-link flow already works.
    */
   async function ensureTab(ref) {
     if (ref) {
@@ -64,7 +77,6 @@
         return r && r.uuid === ref.uuid && r.surface === ref.surface;
       });
       if (match) {
-        await api.tabs.update(match.id, { active: true });
         await waitForReady(match.id);
         return match.id;
       }
@@ -83,7 +95,6 @@
       url: ['*://*.claude.ai/chat/*', '*://*.claude.ai/share/*'],
     });
     if (tab) {
-      await api.tabs.update(tab.id, { active: true });
       await waitForReady(tab.id);
       return tab.id;
     }
@@ -110,7 +121,9 @@
     // script. Inject it once manually, then ping again.
     try {
       // Order matters: each module reads the global the previous one defines.
-      for (const file of ['vendor/fflate.umd.js', 'export-core.js', 'extract.js', 'files.js', 'archive.js', 'content.js']) {
+      // content.js guards itself with `__ceAttached`, so re-injecting the set
+      // is safe — the second pass leaves the original listener in place.
+      for (const file of MODULES) {
         await api.scripting.executeScript({ target: { tabId }, files: [file] });
       }
     } catch (err) {
@@ -180,7 +193,9 @@
         url: ['*://*.claude.ai/chat/*', '*://*.claude.ai/share/*'],
       });
       if (convTab?.url) urlInput.value = convTab.url.split('?')[0];
-      btnCurrent.disabled = !(tab && tab.url && isConversationUrl(tab.url));
+      // Leave the button enabled: `ensureTab` finds the open conversation tab
+      // on any window, and reports a clear error when there is none. Disabling
+      // it here hid a capability the click handler already has.
     } catch {
       /* ignore */
     }

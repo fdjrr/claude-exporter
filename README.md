@@ -50,10 +50,10 @@ Two ways, both produce the same archive:
   appears in the bottom-right corner. While files download the label counts
   them (`Files 2/6 …`), then becomes *Saved* or *Export failed*, and a toast
   confirms the filename.
-- **From the toolbar** — click the extension icon. *Export current tab* works
-  when the active tab is a conversation; or paste a link and choose
-  *Export this link*. If the link isn't open in a tab yet, it is opened in the
-  background automatically.
+- **From the toolbar** — click the extension icon. *Export current tab* uses
+  the active conversation, or any other claude.ai conversation tab that is
+  open; or paste a link and choose *Export this link*. If the conversation
+  isn't open in a tab yet, it is opened in the background automatically.
 
 The `.zip` lands in your normal Downloads folder.
 
@@ -76,7 +76,9 @@ maksud-isi-file-d28aace7.zip
 `conversation.md` opens as plain Markdown anywhere: the conversation title as
 `h1`, then `## Human` / `## Claude` sections in order. Tool calls and their
 results are collapsed into `<details>` blocks, one per call, paired across
-messages by `tool_use_id`. Fenced code picks a fence longer than anything it
+messages by `tool_use_id`. HTML tags inside prose are escaped so a share link cannot inject
+live markup into a viewer, while fenced code stays byte-for-byte. Fenced code
+picks a fence longer than anything it
 contains, and headings inside a message are demoted to `h3` so only the
 conversation's own structure sits at `h1`/`h2`.
 
@@ -195,7 +197,7 @@ That runs three suites, with no dependencies to install:
 
 | Suite | Covers |
 | --- | --- |
-| `tests/run.js` | Renderer against a real snapshot: message counts, cross-message tool pairing, reverse-order results, image blocks, fence safety, heading demotion, URL parsing for both surfaces. Writes `tests/output.md`. |
+| `tests/run.js` | Renderer against a real snapshot: message counts, cross-message tool pairing, reverse-order results, image blocks, fence safety, heading demotion, raw-HTML neutralisation, URL parsing for both surfaces. Writes `tests/output.md`. |
 | `tests/files.test.js` | All three attachment sources found; duplicate paths fetched once; `../` traversal and reserved names sanitised; a 404 marks one file `unavailable` without failing the run. |
 | `tests/archive.test.js` | Manifest shape and deterministic ordering; ZIP entries flat under `files/`; unavailable files absent from the ZIP but present in the manifest; bytes round-trip through `unzipSync`. |
 

@@ -20,23 +20,38 @@
   'use strict';
 
   const MAX_NAME_LEN = 120;
+  /** Longer than this and a "dot suffix" is a name, not an extension. */
+  const MAX_EXT_LEN = 16;
+
+  /**
+   * Trim the edges that a filesystem would otherwise silently drop. Windows
+   * strips trailing dots and spaces on create, so `report.` and `report` land
+   * as the same file — after `uniqueName` already promised they were distinct.
+   */
+  function stripEdges(s) {
+    return s.replace(/^[.\s]+/, '').replace(/[.\s]+$/, '');
+  }
 
   /** Strip anything that could escape the archive's `files/` folder or upset a filesystem. */
   function safeName(name, fallback) {
-    let n = String(name || '')
-      .replace(/[\u0000-\u001f\u007f]/g, '')   // control chars
-      .replace(/[\\/]+/g, '-')                 // path separators
-      .replace(/^\.+/, '')                     // leading dots / ".."
-      .trim();
+    let n = stripEdges(
+      String(name || '')
+        .replace(/[\u0000-\u001f\u007f]/g, '')   // control chars
+        .replace(/[\\/]+/g, '-'),                // path separators
+    );
     // Windows reserves these stems regardless of extension.
     n = n.replace(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i, '_$1$2');
-    if (!n) n = fallback || 'file';
     if (n.length > MAX_NAME_LEN) {
+      // Only a real-looking extension is preserved. `data.<200 chars>` is not
+      // an extension, and slicing to a negative length would grow the name.
       const dot = n.lastIndexOf('.');
-      const ext = dot > 0 ? n.slice(dot) : '';
-      n = n.slice(0, MAX_NAME_LEN - ext.length) + ext;
+      const tail = dot > 0 ? n.slice(dot) : '';
+      const ext = tail.length <= MAX_EXT_LEN ? tail : '';
+      const stem = ext ? n.slice(0, -ext.length) : n;
+      // Re-strip: truncation can leave a dangling separator at the cut.
+      n = stripEdges(stem.slice(0, MAX_NAME_LEN - ext.length)) + ext;
     }
-    return n;
+    return n || fallback || 'file';
   }
 
   /**

@@ -19,6 +19,12 @@
     return;
   }
 
+  // Set when this file first runs. The popup injects the module set into tabs
+  // that predate the extension; without this marker a second injection would
+  // add a second onMessage listener and run every export twice.
+  if (globalThis.__ceAttached) return;
+  globalThis.__ceAttached = true;
+
   const BUTTON_ID = "claude-exporter-btn";
   const TOAST_ID = "claude-exporter-toast";
   const VERSION = chrome.runtime.getManifest().version;

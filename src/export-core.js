@@ -88,7 +88,13 @@
    * This keeps the document outline coherent: h1 = conversation, h2 = message,
    * h3+ = whatever the model itself wrote.
    */
-  function demoteHeadings(text, levels = 2) {
+  /**
+   * Walk the prose lines of a snippet: demote ATX headings by `levels` and pass
+   * every non-code line through `transform`. Lines inside a fenced block are
+   * emitted verbatim — a `# comment` in shell output is not a heading, and an
+   * escaped `<` there would misrepresent the code that was actually run.
+   */
+  function walkProse(text, levels, transform) {
     const out = [];
     let fence = null; // { ch, len } while inside a fenced code block
     for (const line of String(text).split('\n')) {
@@ -111,12 +117,16 @@
       const h = /^(#{1,6})(\s+.*)$/.exec(line);
       if (h) {
         const level = Math.min(6, h[1].length + levels);
-        out.push('#'.repeat(level) + h[2]);
+        out.push('#'.repeat(level) + mapOutsideCode(h[2], transform));
       } else {
-        out.push(line);
+        out.push(mapOutsideCode(line, transform));
       }
     }
     return out.join('\n');
+  }
+
+  function demoteHeadings(text, levels = 2) {
+    return walkProse(text, levels, (line) => line);
   }
 
   // ------------------------------------------------------------ extraction
@@ -134,7 +144,7 @@
       return null;
     }
     if (!/(^|\.)claude\.ai$/i.test(url.hostname)) return null;
-    const m = /^\/share\/([0-9a-f-]{36})\/?$/i.exec(url.pathname);
+    const m = /^\/share\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i.exec(url.pathname);
     return m ? m[1].toLowerCase() : null;
   }
 
@@ -166,7 +176,7 @@
       return null;
     }
     if (!/(^|\.)claude\.ai$/i.test(url.hostname)) return null;
-    const m = /^\/chat\/([0-9a-f-]{36})\/?$/i.exec(url.pathname);
+    const m = /^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i.exec(url.pathname);
     return m ? m[1].toLowerCase() : null;
   }
 
@@ -191,14 +201,23 @@
     return null;
   }
 
+  /**
+   * Plain-text title, never markup. The share owner chooses `snapshot_name`,
+   * and it is the one string that sits at the top of every exported document —
+   * an `<img onerror>` there would fire before any message body is read.
+   */
+  function neutralize(text) {
+    return escapeHtmlText(String(text || '').replace(/\s+/g, ' ').trim());
+  }
+
   function conversationTitle(snapshot) {
     // Share snapshots use `snapshot_name`; private chats use `name`.
     const name = (snapshot.snapshot_name || snapshot.name || '').trim();
-    if (name) return name;
+    if (name) return neutralize(name);
     const firstHuman = (snapshot.chat_messages || []).find((m) => m.sender === 'human');
     const textBlock = (firstHuman?.content || []).find((b) => b?.type === 'text' && b.text);
     if (textBlock) {
-      const line = textBlock.text.replace(/\s+/g, ' ').trim();
+      const line = neutralize(textBlock.text);
       return line.length > 70 ? line.slice(0, 70).trimEnd() + '…' : line;
     }
     return 'Claude conversation';
@@ -207,7 +226,7 @@
   function conversationAuthor(snapshot, fallback = 'Unknown') {
     // Share snapshots name the person who shared; a private chat has no
     // creator field at all because the reader is the owner.
-    return snapshot.created_by || snapshot.creator?.full_name || fallback;
+    return neutralize(snapshot.created_by || snapshot.creator?.full_name || fallback);
   }
 
   /** Both payload shapes carry the id under a different key. */
@@ -220,10 +239,10 @@
   function artifactLine(block) {
     const dc = block.display_content || {};
     const sc = block.structured_content || {};
-    const url = dc.published_url || sc.url;
+    const url = safeUrl(dc.published_url || sc.url);
     if (!url) return '';
     const title = sc.title || dc.title || 'Artifact';
-    return `**Artifact:** [${title}](${url})`;
+    return `**Artifact:** [${linkLabel(title)}](${url})`;
   }
 
   function renderResultContent(block) {
@@ -241,7 +260,7 @@
           // Anthropic-style `{source:{url}}`, plain `{url}` and inline
           // `{source:{data}}` all occur. Only http(s) sources render as an
           // image; base64 data has no URL to inline into Markdown.
-          const src = x.source?.url || x.url;
+          const src = safeUrl(x.source?.url || x.url);
           return src ? `![](${src})` : '_(image attachment)_';
         }
         return jsonBlock(x);
@@ -289,7 +308,104 @@
   }
 
   function escapeInline(text) {
-    return String(text).replace(/[<>`]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '`': '&#96;' }[c]));
+    return String(text).replace(/[<>`&"']/g, (c) => ({
+      '<': '&lt;', '>': '&gt;', '`': '&#96;', '&': '&amp;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
+  /** Only http(s) URLs are ever emitted as image or link targets. */
+  function safeUrl(url) {
+    const s = String(url || '').trim();
+    return /^(https?:)?\/\//i.test(s) || /^data:image\//i.test(s) ? s : '';
+  }
+
+  /** Link text: no brackets that would end the label early, no live HTML. */
+  function linkLabel(text) {
+    return escapeHtmlText(String(text || '')).replace(/[[\]]/g, (c) => `\\${c}`);
+  }
+
+  // `<https://…>` and `<mailto:…>` are links, not tags — CommonMark only
+  // honours a small scheme set there, so a crafted `<script:…>` is escaped
+  // like any other tag rather than slipped through as an autolink.
+  const AUTOLINK = /<(https?|mailto|ftp|tel):[^\s<>]*>/iy;
+  // An `&` that already starts an entity reference is left alone; only a bare
+  // ampersand needs escaping, or `&amp;` in a message would become `&amp;amp;`.
+  const BARE_AMP = /&(?!#\d+;|#x[0-9a-fA-F]+;|[A-Za-z][A-Za-z0-9]*;)/g;
+
+  /**
+   * Message text is somebody else's words — a share link was not necessarily
+   * written by the person exporting it. Markdown renderers pass raw HTML
+   * through, so a `<script>`/`<iframe>`/`<img onerror>` in a transcript would
+   * run in any viewer that renders it. A `<` that can open a tag becomes
+   * `&lt;`; everything else is left alone so blockquotes (`> text`), lists and
+   * emphasis still render.
+   */
+  function escapeHtmlText(text) {
+    const s = String(text);
+    let out = '';
+    let i = 0;
+    while (i < s.length) {
+      const lt = s.indexOf('<', i);
+      if (lt < 0) {
+        out += s.slice(i);
+        break;
+      }
+      out += s.slice(i, lt);
+      AUTOLINK.lastIndex = lt;
+      if (AUTOLINK.test(s)) {
+        const end = s.indexOf('>', lt) + 1;
+        out += s.slice(lt, end);
+        i = end;
+        continue;
+      }
+      // Only a `<` that could actually open a tag needs neutralising; a bare
+      // comparison operator (`a < b`) reads better as itself.
+      out += /[a-zA-Z/!?]/.test(s[lt + 1] || '') ? '&lt;' : '<';
+      i = lt + 1;
+    }
+    return out.replace(BARE_AMP, '&amp;');
+  }
+
+  /**
+   * Apply `fn` to a line of prose while leaving inline code spans untouched.
+   * A renderer never parses HTML inside backticks, so escaping there only
+   * corrupts what the model actually wrote — `` `List<int>` `` has to survive
+   * byte-for-byte, exactly like a fenced block does.
+   */
+  function mapOutsideCode(line, fn) {
+    const s = String(line);
+    let out = '';
+    let i = 0;
+    while (i < s.length) {
+      const open = s.indexOf('`', i);
+      if (open < 0) {
+        out += fn(s.slice(i));
+        break;
+      }
+      out += fn(s.slice(i, open));
+      let j = open;
+      while (s[j] === '`') j += 1;
+      const run = j - open;
+      // The closing run must be exactly as long, matching CommonMark.
+      let close = s.indexOf('`'.repeat(run), j);
+      while (close >= 0 && s[close + run] === '`') {
+        let k = close;
+        while (s[k] === '`') k += 1;
+        close = s.indexOf('`'.repeat(run), k);
+      }
+      if (close < 0) {
+        out += s.slice(open); // unterminated run — treat the rest as text
+        break;
+      }
+      out += s.slice(open, close + run);
+      i = close + run;
+    }
+    return out;
+  }
+
+  /** Heading demotion plus HTML neutralisation, in one pass. */
+  function sanitizeProse(text, levels = 2) {
+    return walkProse(text, levels, escapeHtmlText);
   }
 
   function renderAttachments(msg) {
@@ -305,8 +421,8 @@
       }
       if (!f || typeof f !== 'object') continue;
       const name = f.file_name || f.name || f.filename || 'attachment';
-      const url = f.file_url || f.url || f.preview_url || f.download_url;
-      lines.push(url ? `- [${name}](${url})` : `- ${name}`);
+      const url = safeUrl(f.file_url || f.url || f.preview_url || f.download_url);
+      lines.push(url ? `- [${linkLabel(name)}](${url})` : `- ${linkLabel(name)}`);
     }
     return lines.join('\n');
   }
@@ -320,7 +436,11 @@
    */
   function renderMessage(msg, context = {}) {
     const isHuman = msg.sender === 'human';
-    const role = isHuman ? 'Human' : msg.sender === 'assistant' ? 'Claude' : capitalize(msg.sender || 'message');
+    const role = isHuman
+      ? 'Human'
+      : msg.sender === 'assistant'
+        ? 'Claude'
+        : linkLabel(capitalize(msg.sender || 'message'));
     const time = formatTime(msg.created_at);
 
     const out = [`## ${role}${time ? ` (${time})` : ''}`, ''];
@@ -338,7 +458,9 @@
       if (!b || typeof b !== 'object') continue;
       switch (b.type) {
         case 'text':
-          if ((b.text || '').trim()) out.push(demoteHeadings(b.text.trim()), '');
+          if ((b.text || '').trim()) {
+            out.push(sanitizeProse(b.text.trim()), '');
+          }
           break;
         case 'thinking':
           out.push(renderThinking(b), '');
@@ -374,7 +496,7 @@
     const attachments = renderAttachments(msg);
     if (attachments) out.push(attachments, '');
 
-    if (!blocks.length && msg.text) out.push(String(msg.text).trim(), '');
+    if (!blocks.length && msg.text) out.push(sanitizeProse(String(msg.text).trim()), '');
 
     // Drop the trailing blank line so messages join cleanly.
     while (out.length && out[out.length - 1] === '') out.pop();
@@ -450,12 +572,6 @@
     return `${frontmatter}\n\n${header}\n\n${body}\n`;
   }
 
-  function buildFilename(snapshot) {
-    const slug = slugify(conversationTitle(snapshot)) || 'claude-conversation';
-    const id = String(conversationUuid(snapshot)).slice(0, 8);
-    return id ? `${slug}-${id}.md` : `${slug}.md`;
-  }
-
   /**
    * Trigger a browser download from the current document via a Blob + <a download>.
    * Chosen over chrome.downloads because the Blob lives in the tab (which stays
@@ -472,10 +588,6 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  }
-
-  function downloadMarkdown(markdown, filename) {
-    downloadBlob(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }), filename);
   }
 
   /** `<slug>-<uuid8>.zip`, matching the layout the archive module builds. */
@@ -495,11 +607,10 @@
   api.buildZipName = buildZipName;
   api.conversationTitle = conversationTitle;
   api.snapshotToMarkdown = snapshotToMarkdown;
-  api.buildFilename = buildFilename;
-  api.downloadMarkdown = downloadMarkdown;
   api.fence = fence;
   api.slugify = slugify;
   api.demoteHeadings = demoteHeadings;
+  api.sanitizeProse = sanitizeProse;
 
   root.ClaudeExporter = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

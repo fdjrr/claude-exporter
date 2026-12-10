@@ -65,11 +65,18 @@ check('safeName strips leading dots', F.safeName('...hidden', 'x') === 'hidden')
 check('safeName keeps a windows reserved stem usable',
   F.safeName('con.txt', 'x') === '_con.txt');
 check('safeName falls back when empty', F.safeName('   ', 'file-1') === 'file-1');
+check('safeName drops trailing dot', F.safeName('report.', 'x') === 'report');
+check('safeName drops trailing space', F.safeName('report .json ', 'x') === 'report .json');
+check('safeName dot-only falls back', F.safeName('...', 'file-1') === 'file-1');
 {
   const long = 'a'.repeat(200) + '.json';
   const out = F.safeName(long, 'x');
   check('safeName truncates but keeps extension',
     out.length <= 120 && out.endsWith('.json'));
+}
+{
+  const out = F.safeName('x.' + 'y'.repeat(200), 'x');
+  check('safeName ignores an absurd extension', out.length <= 120);
 }
 
 check('uniqueName passthrough', F.uniqueName('a.txt', new Set()) === 'a.txt');
