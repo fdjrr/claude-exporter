@@ -90,16 +90,21 @@
    */
   function demoteHeadings(text, levels = 2) {
     const out = [];
-    let fenceMarker = null;
+    let fence = null; // { ch, len } while inside a fenced code block
     for (const line of String(text).split('\n')) {
-      const open = /^\s*(`{3,}|~{3,})/.exec(line);
-      if (open) {
-        if (fenceMarker === null) fenceMarker = open[1][0].repeat(open[1].length);
-        else if (line.trim().startsWith(fenceMarker)) fenceMarker = null;
+      const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fence) {
+        // A fence closes only with the same char, a run at least as long as the
+        // opener, and no info string — matching CommonMark. A shorter inner run
+        // (e.g. ``` inside a ```` block) stays literal.
+        if (m && m[1][0] === fence.ch && m[1].length >= fence.len && !m[2].trim()) {
+          fence = null;
+        }
         out.push(line);
         continue;
       }
-      if (fenceMarker !== null) {
+      if (m) {
+        fence = { ch: m[1][0], len: m[1].length };
         out.push(line);
         continue;
       }
@@ -131,6 +136,16 @@
     if (!/(^|\.)claude\.ai$/i.test(url.hostname)) return null;
     const m = /^\/share\/([0-9a-f-]{36})\/?$/i.exec(url.pathname);
     return m ? m[1].toLowerCase() : null;
+  }
+
+  /**
+   * Canonical share URL. `www.claude.ai` resolves to the same page but sits
+   * outside the manifest's `https://claude.ai/*` match patterns, so callers
+   * open tabs at this normalized URL instead of whatever the user pasted.
+   */
+  function canonicalShareUrl(input) {
+    const uuid = parseShareUrl(input);
+    return uuid ? `https://claude.ai/share/${uuid}` : null;
   }
 
   function conversationTitle(snapshot) {
@@ -172,8 +187,11 @@
         if (!x || typeof x !== 'object') return fence(String(x));
         if (x.type === 'text') return fence(x.text || '');
         if (x.type === 'image') {
-          const src = x.source?.url || x.url || x.source?.data;
-          return src && x.source?.url ? `![](${src})` : '_(image attachment)_';
+          // Anthropic-style `{source:{url}}`, plain `{url}` and inline
+          // `{source:{data}}` all occur. Only http(s) sources render as an
+          // image; base64 data has no URL to inline into Markdown.
+          const src = x.source?.url || x.url;
+          return src ? `![](${src})` : '_(image attachment)_';
         }
         return jsonBlock(x);
       });
@@ -229,6 +247,11 @@
       .concat(Array.isArray(msg.files) ? msg.files : []);
     const lines = [];
     for (const f of items) {
+      // `files` is sometimes an array of bare file UUIDs rather than objects.
+      if (typeof f === 'string' && f.trim()) {
+        lines.push(`- File \`${f.trim()}\``);
+        continue;
+      }
       if (!f || typeof f !== 'object') continue;
       const name = f.file_name || f.name || f.filename || 'attachment';
       const url = f.file_url || f.url || f.preview_url || f.download_url;
@@ -237,19 +260,29 @@
     return lines.join('\n');
   }
 
-  function renderMessage(msg) {
+  /**
+   * Render one message. `context` lets a tool call pair with its result even
+   * when claude.ai puts the `tool_result` in a later message than the
+   * `tool_use` (some snapshots do). The caller passes a conversation-wide
+   * `resultsById` map plus a `consumed` set so a result is rendered exactly
+   * once, attached to its call instead of as a standalone block.
+   */
+  function renderMessage(msg, context = {}) {
     const isHuman = msg.sender === 'human';
     const role = isHuman ? 'Human' : msg.sender === 'assistant' ? 'Claude' : capitalize(msg.sender || 'message');
     const time = formatTime(msg.created_at);
 
     const out = [`## ${role}${time ? ` (${time})` : ''}`, ''];
     const blocks = Array.isArray(msg.content) ? msg.content : [];
-    const resultsById = new Map();
-    for (const b of blocks) {
-      if (b && b.type === 'tool_result' && b.tool_use_id) resultsById.set(b.tool_use_id, b);
-    }
 
-    const consumed = new Set();
+    // Same-message results take priority; fall back to the conversation-wide map.
+    const sameMessageResults = new Map();
+    for (const b of blocks) {
+      if (b && b.type === 'tool_result' && b.tool_use_id) sameMessageResults.set(b.tool_use_id, b);
+    }
+    const resultsById = context.resultsById || new Map();
+    const consumed = context.consumed || new Set();
+
     for (const b of blocks) {
       if (!b || typeof b !== 'object') continue;
       switch (b.type) {
@@ -260,13 +293,19 @@
           out.push(renderThinking(b), '');
           break;
         case 'tool_use': {
-          const result = resultsById.get(b.id);
+          // If the result was already emitted standalone (it appeared BEFORE
+          // this call in the transcript), leave it there: keep history order
+          // rather than relocating the result into the call's details block.
+          const result = consumed.has(b.id)
+            ? undefined
+            : sameMessageResults.get(b.id) || resultsById.get(b.id);
           if (result) consumed.add(b.id);
           out.push(renderToolCall(b, result), '');
           break;
         }
         case 'tool_result':
           if (b.tool_use_id && consumed.has(b.tool_use_id)) break;
+          if (b.tool_use_id) consumed.add(b.tool_use_id);
           out.push(renderStandaloneResult(b), '');
           break;
         default:
@@ -288,6 +327,9 @@
 
     // Drop the trailing blank line so messages join cleanly.
     while (out.length && out[out.length - 1] === '') out.pop();
+    // A turn whose only block was a tool_result already folded into an earlier
+    // tool call has nothing left to show — skip it rather than emit a bare heading.
+    if (out.length <= 1) return '';
     return out.join('\n');
   }
 
@@ -337,7 +379,21 @@
       '---',
     ].filter((l) => l !== null).join('\n');
 
-    const body = messages.map(renderMessage).join('\n\n---\n\n');
+    // Index every tool_result in the conversation so a tool_use can still show
+    // its result when the two land in different messages.
+    const resultsById = new Map();
+    for (const m of messages) {
+      for (const b of (Array.isArray(m.content) ? m.content : [])) {
+        if (b && b.type === 'tool_result' && b.tool_use_id && !resultsById.has(b.tool_use_id)) {
+          resultsById.set(b.tool_use_id, b);
+        }
+      }
+    }
+    const consumed = new Set();
+    const body = messages
+      .map((m) => renderMessage(m, { resultsById, consumed }))
+      .filter(Boolean)
+      .join('\n\n---\n\n');
 
     return `${frontmatter}\n\n${header}\n\n${body}\n`;
   }
@@ -368,6 +424,7 @@
   }
 
   api.parseShareUrl = parseShareUrl;
+  api.canonicalShareUrl = canonicalShareUrl;
   api.conversationTitle = conversationTitle;
   api.snapshotToMarkdown = snapshotToMarkdown;
   api.buildFilename = buildFilename;

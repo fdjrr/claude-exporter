@@ -20,13 +20,13 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://claude.ai/share/*"],
+      "matches": ["https://*.claude.ai/share/*"],
       "js": ["export-core.js", "content.js"],
       "run_at": "document_idle"
     }
   ],
   "permissions": ["activeTab", "scripting"],
-  "host_permissions": ["https://claude.ai/*"],
+  "host_permissions": ["https://*.claude.ai/*"],
   "browser_specific_settings": {
     "gecko": {
       "id": "claude-exporter@local",

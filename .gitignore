@@ -5,8 +5,16 @@
 # Rendered test output (regenerate with `node tests/run.js`)
 tests/output.md
 
+# Playwright MCP browser traces / console dumps
+.playwright-mcp/
+
 # OS / editor noise
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+
+# Stray binaries
+*.exe
+*.dmg
+*.msi

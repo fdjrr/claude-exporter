@@ -40,12 +40,85 @@ const body = fs.readFileSync(path.join(__dirname, 'output.md'), 'utf8');
 // No emoji anywhere in the rendered document.
 check('output is emoji-free', !/\p{Extended_Pictographic}/u.test(body));
 
+// Cross-message pairing: a tool_use whose result sits in the NEXT message must
+// still render its result (and not as a duplicate standalone block).
+{
+  const snap = {
+    snapshot_name: 'pairing',
+    chat_messages: [
+      { sender: 'human', created_at: '2026-01-01T00:00:00Z', content: [{ type: 'text', text: 'go' }] },
+      { sender: 'assistant', created_at: '2026-01-01T00:00:01Z',
+        content: [{ type: 'tool_use', id: 'tu1', name: 'bash', input: { cmd: 'ls' } }] },
+      { sender: 'human', created_at: '2026-01-01T00:00:02Z',
+        content: [{ type: 'tool_result', tool_use_id: 'tu1', name: 'bash', content: 'a.txt' }] },
+    ],
+  };
+  const out = X.snapshotToMarkdown(snap);
+  check('cross-message result attached to its call', out.includes('a.txt') && !out.includes('_(no result captured)_'));
+  check('cross-message result not duplicated', (out.match(/a\.txt/g) || []).length === 1);
+}
+
+// Reverse order: a result that precedes its call stays a standalone block and
+// is NOT rendered a second time inside the call.
+{
+  const snap = {
+    snapshot_name: 'reverse',
+    chat_messages: [
+      { sender: 'human', created_at: '2026-01-01T00:00:00Z',
+        content: [{ type: 'tool_result', tool_use_id: 'tu1', name: 'bash', content: 'zzz' }] },
+      { sender: 'assistant', created_at: '2026-01-01T00:00:01Z',
+        content: [{ type: 'tool_use', id: 'tu1', name: 'bash', input: { cmd: 'ls' } }] },
+    ],
+  };
+  const out = X.snapshotToMarkdown(snap);
+  check('reverse-order result emitted exactly once', (out.match(/zzz/g) || []).length === 1);
+  check('reverse-order call renders without its result', out.includes('_(no result captured)_'));
+}
+
+// Image blocks: nested source URL, bare url, and unusable inline data.
+{
+  const withImg = (blocks) => X.snapshotToMarkdown({
+    snapshot_name: 'img',
+    chat_messages: [{ sender: 'assistant', created_at: '2026-01-01T00:00:00Z',
+      content: [{ type: 'tool_use', id: 'a', name: 'shot', input: {} },
+                { type: 'tool_result', tool_use_id: 'a', content: blocks }] }],
+  });
+  check('image: nested source.url inlines',
+    withImg([{ type: 'image', source: { url: 'https://x/a.png' } }]).includes('![](https://x/a.png)'));
+  check('image: bare url inlines',
+    withImg([{ type: 'image', url: 'https://x/b.png' }]).includes('![](https://x/b.png)'));
+  check('image: inline base64 falls back to placeholder',
+    withImg([{ type: 'image', source: { data: 'AAAA' } }]).includes('_(image attachment)_'));
+}
+
+// Canonical URL: www host is normalized so manifests/tab queries match.
+check('canonicalShareUrl strips www',
+  X.canonicalShareUrl('https://www.claude.ai/share/6e51f8b0-56b3-4160-a91d-ed8c6a319247') ===
+  'https://claude.ai/share/6e51f8b0-56b3-4160-a91d-ed8c6a319247');
+check('canonicalShareUrl null on bad input', X.canonicalShareUrl('https://example.com/share/x') === null);
+
 // Demotion: message-internal headings must sit at h3+, code fences untouched.
 const outside = body.split('\n').filter((l) => /^#{1,2} /.test(l));
 check('only conversation/message headings at h1-h2',
   outside.every((l) => /^# /.test(l) || /^## (Human|Claude)/.test(l)));
 check('demote skips fenced code',
   X.demoteHeadings('# t\n```sh\n# comment\n```').includes('# comment'));
+// A shorter backtick run inside a longer fence must not close it.
+check('demote longer fence survives shorter inner run',
+  X.demoteHeadings('````\n```\n# still code\n````\n# prose').endsWith('### prose'));
+
+// Attachment objects and bare-UUID file lists both survive.
+{
+  const snap = {
+    snapshot_name: 'att',
+    chat_messages: [{
+      sender: 'human', created_at: '2026-01-01T00:00:00Z',
+      content: [{ type: 'text', text: 'see files' }],
+      files: ['11111111-2222-3333-4444-555555555555'],
+    }],
+  };
+  check('bare-uuid file listed', X.snapshotToMarkdown(snap).includes('11111111-2222-3333-4444-555555555555'));
+}
 
 console.log(`bytes=${md.length} tools=${tools.length} results=${results.length} file=${filename}`);
 if (fails.length) {
