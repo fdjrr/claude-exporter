@@ -20,13 +20,29 @@
   }
 
   /**
+   * The extension's own version. In the browser this is the manifest's; in
+   * Node it comes from package.json. `buildManifest` is the only place that
+   * stamps it, so a release bump touches manifest.json and package.json and
+   * nothing else — an archive never claims a version its code does not have.
+   */
+  function ownVersion() {
+    try {
+      if (root.chrome?.runtime?.getManifest) return root.chrome.runtime.getManifest().version;
+      if (typeof require === 'function') return require('../package.json').version;
+    } catch {
+      /* fall through — the caller's meta.version still wins */
+    }
+    return '';
+  }
+
+  /**
    * Manifest describes what is in the archive without the reader having to open
    * every file: where each one came from and whether it made it in.
    */
   function buildManifest(snapshot, fileRecords, meta = {}) {
     return {
       generator: 'claude-exporter',
-      version: meta.version || '2.0.0',
+      version: meta.version || ownVersion(),
       conversation: {
         uuid: meta.uuid || '',
         title: meta.title || '',

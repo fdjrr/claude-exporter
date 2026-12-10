@@ -27,11 +27,15 @@ const files = [
   },
 ];
 
+// Read from package.json rather than repeating a literal: a release bump must
+// not leave the suite asserting last release's number.
+const pkgVersion = require('../package.json').version;
+
 const meta = {
   uuid: 'd28aace7-ffcc-4c44-a2ca-6032b9b8e4b8',
   title: 'Maksud isi file',
   url: 'https://claude.ai/chat/d28aace7-ffcc-4c44-a2ca-6032b9b8e4b8',
-  version: '2.0.0',
+  version: pkgVersion,
 };
 
 // --- manifest --------------------------------------------------------------
@@ -39,7 +43,9 @@ const meta = {
 const manifest = A.buildManifest(snapshot, files, meta);
 
 check('manifest is tagged with the generator',
-  manifest.generator === 'claude-exporter' && manifest.version === '2.0.0');
+  manifest.generator === 'claude-exporter' && manifest.version === pkgVersion);
+check('manifest falls back to the package version',
+  A.buildManifest(snapshot, []).version === pkgVersion);
 check('manifest records conversation identity',
   manifest.conversation.uuid === meta.uuid &&
   manifest.conversation.title === meta.title &&
