@@ -32,8 +32,14 @@
 
   // --------------------------------------------------------------- tab flow
 
-  function isShareUrl(u) {
-    return !!X.parseShareUrl(u);
+  function isConversationUrl(u) {
+    return !!X.parseConversationRef(u);
+  }
+
+  function canonicalUrl(ref) {
+    return ref.surface === 'chat'
+      ? X.canonicalChatUrl(ref.uuid)
+      : X.canonicalShareUrl(ref.uuid);
   }
 
   async function getActiveTab() {
@@ -48,12 +54,15 @@
    * `active: false` is deliberate: making a new tab active closes the popup and
    * its JS context with it, so the awaited export below would never finish.
    */
-  async function ensureTab(url) {
-    if (url) {
-      const uuid = X.parseShareUrl(url);
-      const target = X.canonicalShareUrl(url) || url;
+  async function ensureTab(ref) {
+    if (ref) {
+      const target = canonicalUrl(ref);
       const tabs = await api.tabs.query({ url: '*://*.claude.ai/*' });
-      const match = tabs.find((t) => t.url && X.parseShareUrl(t.url) === uuid);
+      // Same UUID on the other surface is a different page; match both.
+      const match = tabs.find((t) => {
+        const r = t.url && X.parseConversationRef(t.url);
+        return r && r.uuid === ref.uuid && r.surface === ref.surface;
+      });
       if (match) {
         await api.tabs.update(match.id, { active: true });
         await waitForReady(match.id);
@@ -65,18 +74,20 @@
     }
 
     const active = await getActiveTab();
-    if (active && active.id && active.url && isShareUrl(active.url)) {
+    if (active && active.id && active.url && isConversationUrl(active.url)) {
       await waitForReady(active.id);
       return active.id;
     }
 
-    const [tab] = await api.tabs.query({ url: '*://*.claude.ai/share/*' });
+    const [tab] = await api.tabs.query({
+      url: ['*://*.claude.ai/chat/*', '*://*.claude.ai/share/*'],
+    });
     if (tab) {
       await api.tabs.update(tab.id, { active: true });
       await waitForReady(tab.id);
       return tab.id;
     }
-    throw new Error('Open a claude.ai share link first — none was found.');
+    throw new Error('Open a claude.ai conversation first — none was found.');
   }
 
   /** Poll until the content script answers `ce:ping` (with a timeout). */
@@ -98,8 +109,10 @@
     // A page opened before the extension was installed won't have the content
     // script. Inject it once manually, then ping again.
     try {
-      await api.scripting.executeScript({ target: { tabId }, files: ['export-core.js'] });
-      await api.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+      // Order matters: each module reads the global the previous one defines.
+      for (const file of ['vendor/fflate.umd.js', 'export-core.js', 'extract.js', 'files.js', 'archive.js', 'content.js']) {
+        await api.scripting.executeScript({ target: { tabId }, files: [file] });
+      }
     } catch (err) {
       throw new Error(`Could not attach to the page: ${err.message}`);
     }
@@ -122,19 +135,23 @@
   }
 
   async function run(targetUrl) {
-    const uuid = targetUrl ? X.parseShareUrl(targetUrl) : null;
-    if (targetUrl && !uuid) {
-      setStatus('err', 'That link is not a claude.ai/share/… URL.');
+    const ref = targetUrl ? X.parseConversationRef(targetUrl) : null;
+    if (targetUrl && !ref) {
+      setStatus('err', 'That is not a claude.ai/chat/… or /share/… link.');
       return;
     }
 
     setBusy(true);
     setStatus('busy', 'Preparing the Claude tab…');
     try {
-      const tabId = await ensureTab(uuid ? targetUrl : null);
+      const tabId = await ensureTab(ref);
       setStatus('busy', 'Exporting conversation…');
       const result = await exportInTab(tabId);
-      setStatus('ok', `Saved “${result.title}” (${result.messages} messages) → ${result.filename}`);
+      const extra = result.missing ? `, ${result.missing} file(s) unavailable` : '';
+      setStatus(
+        'ok',
+        `Saved “${result.title}” — ${result.messages} messages, ${result.files} file(s)${extra} → ${result.filename}`,
+      );
     } catch (err) {
       setStatus('err', err.message || String(err));
     } finally {
@@ -150,18 +167,20 @@
     if (e.key === 'Enter') run(urlInput.value.trim());
   });
 
-  // Pre-fill with a share URL from the current tab when possible.
+  // Pre-fill with a conversation URL from the current tab when possible.
   (async () => {
     try {
       const tab = await getActiveTab();
-      if (tab?.url && isShareUrl(tab.url)) {
+      if (tab?.url && isConversationUrl(tab.url)) {
         urlInput.value = tab.url.split('?')[0];
         btnCurrent.textContent = 'Export this tab';
         return;
       }
-      const [shareTab] = await api.tabs.query({ url: '*://*.claude.ai/share/*' });
-      if (shareTab?.url) urlInput.value = shareTab.url.split('?')[0];
-      btnCurrent.disabled = !(tab && tab.url && isShareUrl(tab.url));
+      const [convTab] = await api.tabs.query({
+        url: ['*://*.claude.ai/chat/*', '*://*.claude.ai/share/*'],
+      });
+      if (convTab?.url) urlInput.value = convTab.url.split('?')[0];
+      btnCurrent.disabled = !(tab && tab.url && isConversationUrl(tab.url));
     } catch {
       /* ignore */
     }

@@ -88,10 +88,10 @@
     <img src="icons/icon-48.png" alt="">
     <h1>Claude Exporter</h1>
   </header>
-  <p class="sub">Save a shared conversation as a Markdown file.</p>
+  <p class="sub">Save a conversation and its files as one ZIP archive.</p>
 
-  <label for="url">Claude share link</label>
-  <input id="url" type="url" placeholder="https://claude.ai/share/00000000-…" autocomplete="off" spellcheck="false">
+  <label for="url">Claude conversation link</label>
+  <input id="url" type="url" placeholder="https://claude.ai/chat/00000000-…" autocomplete="off" spellcheck="false">
 
   <div class="actions">
     <button id="current" class="primary" type="button">Export current tab</button>
@@ -101,11 +101,16 @@
   <div id="status" role="status" aria-live="polite"></div>
 
   <footer>
-    Opens the share page in a background tab when needed, then downloads the
-    <code>.md</code> file. Works without signing in to claude.ai.
+    Downloads <code>conversation.md</code>, <code>manifest.json</code> and every
+    attached file under <code>files/</code>. Your own chats need you to be signed
+    in to claude.ai; shared links do not.
   </footer>
 
+  <script src="vendor/fflate.umd.js"></script>
   <script src="export-core.js"></script>
+  <script src="extract.js"></script>
+  <script src="files.js"></script>
+  <script src="archive.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

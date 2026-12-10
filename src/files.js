@@ -1,0 +1,179 @@
+/**
+ * Collect every downloadable file that belongs to a conversation.
+ *
+ * Three sources, all present in the JSON the extractor already has:
+ *
+ *   msg.files[]                  uploads the user attached to a turn
+ *   msg.attachments[]            code/text snippets, bytes inline as
+ *                                `extracted_content` — no network needed
+ *   tool_result.structured_content.path
+ *                                files Claude produced (create_file, view)
+ *
+ * Chats and shares do not expose the same download route, so the caller passes
+ * a `download(path)` function that knows which API to call. Everything here is
+ * transport-agnostic and therefore testable in plain Node.
+ *
+ * A file that cannot be fetched is recorded with status 'unavailable' rather
+ * than aborting the export: a partial archive beats no archive.
+ */
+(function (root) {
+  'use strict';
+
+  const MAX_NAME_LEN = 120;
+
+  /** Strip anything that could escape the archive's `files/` folder or upset a filesystem. */
+  function safeName(name, fallback) {
+    let n = String(name || '')
+      .replace(/[\u0000-\u001f\u007f]/g, '')   // control chars
+      .replace(/[\\/]+/g, '-')                 // path separators
+      .replace(/^\.+/, '')                     // leading dots / ".."
+      .trim();
+    // Windows reserves these stems regardless of extension.
+    n = n.replace(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i, '_$1$2');
+    if (!n) n = fallback || 'file';
+    if (n.length > MAX_NAME_LEN) {
+      const dot = n.lastIndexOf('.');
+      const ext = dot > 0 ? n.slice(dot) : '';
+      n = n.slice(0, MAX_NAME_LEN - ext.length) + ext;
+    }
+    return n;
+  }
+
+  /**
+   * Give every file a unique flat name. The archive keeps one `files/` folder,
+   * so the second `data.json` becomes `data-2.json`.
+   */
+  function uniqueName(name, taken) {
+    if (!taken.has(name)) return name;
+    const dot = name.lastIndexOf('.');
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    for (let i = 2; ; i += 1) {
+      const candidate = `${stem}-${i}${ext}`;
+      if (!taken.has(candidate)) return candidate;
+    }
+  }
+
+  function baseName(path) {
+    const s = String(path || '');
+    const cut = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return cut >= 0 ? s.slice(cut + 1) : s;
+  }
+
+  /**
+   * Enumerate candidates without touching the network. Ordering is stable:
+   * uploads and attachments are listed per message, artifacts are discovered in
+   * document order, and duplicate `path`s are only downloaded once.
+   */
+  function collectCandidates(snapshot) {
+    const messages = Array.isArray(snapshot.chat_messages) ? snapshot.chat_messages : [];
+    const seenPaths = new Set();
+    const seenInline = new Set();
+    const out = [];
+
+    const pushInline = (att, index) => {
+      const name = att.file_name || att.name || `attachment-${index}`;
+      const key = `${name}:${att.file_size ?? ''}`;
+      if (seenInline.has(key)) return;
+      seenInline.add(key);
+      out.push({
+        kind: 'attachment',
+        name,
+        source: null,
+        inline: String(att.extracted_content ?? ''),
+      });
+    };
+
+    const pushRemote = (path, name, kind) => {
+      if (!path || seenPaths.has(path)) return;
+      seenPaths.add(path);
+      out.push({ kind, name: name || baseName(path), source: path, inline: null });
+    };
+
+    for (const msg of messages) {
+      const files = Array.isArray(msg.files) ? msg.files : [];
+      for (const f of files) {
+        // Older payloads carry bare UUID strings with no path — nothing to fetch.
+        if (typeof f === 'string') continue;
+        if (!f || typeof f !== 'object' || !f.path) continue;
+        pushRemote(f.path, f.file_name, 'upload');
+      }
+
+      const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
+      for (const a of atts) {
+        if (a && typeof a === 'object' && typeof a.extracted_content === 'string') {
+          pushInline(a, out.length);
+        }
+      }
+
+      for (const b of Array.isArray(msg.content) ? msg.content : []) {
+        if (!b || b.type !== 'tool_result') continue;
+        const sc = b.structured_content;
+        const path = sc && typeof sc.path === 'string' ? sc.path : null;
+        // `view` on an input file would re-download an upload we already have.
+        if (path && !seenPaths.has(path)) pushRemote(path, null, 'artifact');
+      }
+    }
+
+    return out;
+  }
+
+  /**
+   * Download every candidate. `download(path)` resolves to a Uint8Array.
+   * Runs at most `concurrency` fetches at once and never rejects: failures come
+   * back in the record's `status`/`error` fields.
+   */
+  async function collectFiles(snapshot, download, options = {}) {
+    const concurrency = options.concurrency || 3;
+    const onProgress = options.onProgress || (() => {});
+    const candidates = collectCandidates(snapshot);
+    const taken = new Set(['conversation.md', 'manifest.json']);
+    const records = new Array(candidates.length);
+    let done = 0;
+
+    async function run(index) {
+      const c = candidates[index];
+      const name = uniqueName(safeName(c.name, `${c.kind}-${index + 1}`), taken);
+      taken.add(name);
+      const record = {
+        name,
+        path: `files/${name}`,
+        kind: c.kind,
+        source: c.source,
+        bytes: null,
+        status: 'ok',
+        error: null,
+      };
+      try {
+        if (c.inline !== null) {
+          record.bytes = new TextEncoder().encode(c.inline);
+        } else {
+          record.bytes = await download(c.source);
+        }
+      } catch (err) {
+        record.status = 'unavailable';
+        record.error = err && err.message ? err.message : String(err);
+        record.bytes = null;
+      }
+      records[index] = record;
+      done += 1;
+      onProgress(done, candidates.length, name);
+    }
+
+    let next = 0;
+    const workers = Array.from({ length: Math.min(concurrency, candidates.length) }, async () => {
+      while (next < candidates.length) {
+        const i = next;
+        next += 1;
+        await run(i);
+      }
+    });
+    await Promise.all(workers);
+    return records;
+  }
+
+  const api = { safeName, uniqueName, collectCandidates, collectFiles };
+
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.CEFiles = api;
+})(typeof globalThis !== 'undefined' ? globalThis : self);

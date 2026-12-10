@@ -148,8 +148,52 @@
     return uuid ? `https://claude.ai/share/${uuid}` : null;
   }
 
+  /**
+   * The user's own conversation at /chat/<uuid>. Same UUID syntax as a share
+   * link, different page and different API — a chat is fetched from
+   * /api/organizations/<org>/chat_conversations/<uuid> with the signed-in
+   * session, while a share is fetched from /api/chat_snapshots/<uuid>.
+   */
+  function parseChatUrl(input) {
+    const text = String(input || '').trim();
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text)) {
+      return text.toLowerCase();
+    }
+    let url;
+    try {
+      url = new URL(text);
+    } catch {
+      return null;
+    }
+    if (!/(^|\.)claude\.ai$/i.test(url.hostname)) return null;
+    const m = /^\/chat\/([0-9a-f-]{36})\/?$/i.exec(url.pathname);
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  function canonicalChatUrl(input) {
+    const uuid = parseChatUrl(input);
+    return uuid ? `https://claude.ai/chat/${uuid}` : null;
+  }
+
+  /**
+   * Classify whatever the user typed or opened: `{ uuid, surface: 'share'|'chat' }`
+   * or null. A bare UUID is assumed to be a share link (the popup's historical
+   * input) — callers that know better override the surface.
+   */
+  function parseConversationRef(input) {
+    const text = String(input || '').trim();
+    const isBare = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text);
+    if (isBare) return { uuid: text.toLowerCase(), surface: 'share' };
+    const share = parseShareUrl(text);
+    if (share) return { uuid: share, surface: 'share' };
+    const chat = parseChatUrl(text);
+    if (chat) return { uuid: chat, surface: 'chat' };
+    return null;
+  }
+
   function conversationTitle(snapshot) {
-    const name = (snapshot.snapshot_name || '').trim();
+    // Share snapshots use `snapshot_name`; private chats use `name`.
+    const name = (snapshot.snapshot_name || snapshot.name || '').trim();
     if (name) return name;
     const firstHuman = (snapshot.chat_messages || []).find((m) => m.sender === 'human');
     const textBlock = (firstHuman?.content || []).find((b) => b?.type === 'text' && b.text);
@@ -160,8 +204,15 @@
     return 'Claude conversation';
   }
 
-  function conversationAuthor(snapshot) {
-    return snapshot.created_by || snapshot.creator?.full_name || 'Unknown';
+  function conversationAuthor(snapshot, fallback = 'Unknown') {
+    // Share snapshots name the person who shared; a private chat has no
+    // creator field at all because the reader is the owner.
+    return snapshot.created_by || snapshot.creator?.full_name || fallback;
+  }
+
+  /** Both payload shapes carry the id under a different key. */
+  function conversationUuid(snapshot) {
+    return snapshot.conversation_uuid || snapshot.uuid || '';
   }
 
   // -------------------------------------------------------------- rendering
@@ -341,14 +392,15 @@
   // ---------------------------------------------------------------- export
 
   function snapshotToMarkdown(snapshot, options = {}) {
-    const shareUrl = options.shareUrl || '';
+    // `shareUrl` is the historical name; `sourceUrl` reads better for chats.
+    const shareUrl = options.shareUrl || options.sourceUrl || '';
     const messages = Array.isArray(snapshot.chat_messages) ? snapshot.chat_messages : [];
     if (!messages.length) {
       throw new Error('This conversation has no messages to export.');
     }
 
     const title = conversationTitle(snapshot);
-    const author = conversationAuthor(snapshot);
+    const author = conversationAuthor(snapshot, options.authorFallback || 'Unknown');
     const exportedAt = new Date().toISOString();
     // snapshot.created_at is when the share was taken; the first message is the
     // real start of the conversation and is what a reader wants to see.
@@ -361,7 +413,7 @@
       `title: ${yaml(title)}`,
       `author: ${yaml(author)}`,
       shareUrl ? `share_url: ${yaml(shareUrl)}` : null,
-      `conversation_uuid: ${yaml(snapshot.conversation_uuid || '')}`,
+      `conversation_uuid: ${yaml(conversationUuid(snapshot))}`,
       `created_at: ${yaml(startedAt)}`,
       `updated_at: ${yaml(snapshot.updated_at || '')}`,
       `messages: ${messages.length}`,
@@ -400,7 +452,7 @@
 
   function buildFilename(snapshot) {
     const slug = slugify(conversationTitle(snapshot)) || 'claude-conversation';
-    const id = String(snapshot.conversation_uuid || '').slice(0, 8);
+    const id = String(conversationUuid(snapshot)).slice(0, 8);
     return id ? `${slug}-${id}.md` : `${slug}.md`;
   }
 
@@ -409,8 +461,7 @@
    * Chosen over chrome.downloads because the Blob lives in the tab (which stays
    * alive) rather than in a popup that closes the moment focus moves away.
    */
-  function downloadMarkdown(markdown, filename) {
-    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+  function downloadBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -423,8 +474,25 @@
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   }
 
+  function downloadMarkdown(markdown, filename) {
+    downloadBlob(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }), filename);
+  }
+
+  /** `<slug>-<uuid8>.zip`, matching the layout the archive module builds. */
+  function buildZipName(snapshot) {
+    const slug = slugify(conversationTitle(snapshot)) || 'claude-conversation';
+    const id = String(conversationUuid(snapshot)).slice(0, 8);
+    return id ? `${slug}-${id}.zip` : `${slug}.zip`;
+  }
+
   api.parseShareUrl = parseShareUrl;
   api.canonicalShareUrl = canonicalShareUrl;
+  api.parseChatUrl = parseChatUrl;
+  api.canonicalChatUrl = canonicalChatUrl;
+  api.parseConversationRef = parseConversationRef;
+  api.conversationUuid = conversationUuid;
+  api.downloadBlob = downloadBlob;
+  api.buildZipName = buildZipName;
   api.conversationTitle = conversationTitle;
   api.snapshotToMarkdown = snapshotToMarkdown;
   api.buildFilename = buildFilename;

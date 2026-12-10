@@ -1,0 +1,10 @@
+{
+  "name": "claude-exporter",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Export a Claude.ai conversation and its attachments as one ZIP archive.",
+  "scripts": {
+    "test": "node tests/run.js && node tests/files.test.js && node tests/archive.test.js"
+  },
+  "license": "MIT"
+}

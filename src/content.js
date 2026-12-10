@@ -1,12 +1,14 @@
 /**
  * Claude Exporter — content script.
  *
- * Runs on claude.ai/share/<uuid> pages. Two jobs:
- *   1. Inject a floating "Export Markdown" button.
- *   2. Answer messages from the popup: {type:'ping'} and {type:'export'}.
+ * Runs on claude.ai/share/<uuid> (public link) and claude.ai/chat/<uuid> (the
+ * signed-in user's own conversation). Three jobs:
+ *   1. Inject a floating "Export ZIP" button.
+ *   2. Answer messages from the popup: {type:'ce:ping'} and {type:'ce:export'}.
+ *   3. Run the export: fetch → render → collect files → zip → download.
  *
  * All fetching happens here, in the tab's own origin, so Cloudflare's __cf_bm
- * cookie is already present and the request is a plain same-origin GET.
+ * cookie is already present and every request is a plain same-origin GET.
  */
 (function () {
   "use strict";
@@ -19,55 +21,76 @@
 
   const BUTTON_ID = "claude-exporter-btn";
   const TOAST_ID = "claude-exporter-toast";
-  const API_PATH = "/api/chat_snapshots/";
-  const API_QUERY =
-    "?rendering_mode=messages&render_all_tools=true&renders_source_card=true&renders_tally_table_bars=true";
+  const VERSION = chrome.runtime.getManifest().version;
 
   let busy = false;
 
-  // ---------------------------------------------------------------- network
-
-  async function fetchSnapshot(uuid) {
-    const res = await fetch(API_PATH + encodeURIComponent(uuid) + API_QUERY, {
-      credentials: "include",
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    });
-    if (res.status === 404)
-      throw new Error(
-        "Conversation not found — the share link may have been revoked.",
-      );
-    if (res.status === 403) {
-      throw new Error(
-        "Access denied by claude.ai. Reload this page and try again.",
-      );
-    }
-    if (!res.ok) throw new Error(`claude.ai returned HTTP ${res.status}.`);
-
-    const text = await res.text();
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error("claude.ai returned an unexpected (non-JSON) response.");
-    }
-  }
-
   // ----------------------------------------------------------------- export
 
-  async function exportCurrentPage() {
-    const uuid = X.parseShareUrl(location.href);
-    if (!uuid) throw new Error("This page is not a Claude share link.");
+  /** Stage name rides along with the error so the toast says what broke. */
+  function stageError(stage, err) {
+    const detail = err && err.message ? err.message : String(err);
+    const out = new Error(`${stage}: ${detail}`);
+    out.stage = stage;
+    return out;
+  }
 
-    const snapshot = await fetchSnapshot(uuid);
+  async function exportCurrentPage() {
+    const ref = X.parseConversationRef(location.href);
+    if (!ref) throw new Error("This page is not a Claude conversation.");
+
+    let extracted;
+    try {
+      extracted = await CEExtract.fetchConversation(ref);
+    } catch (err) {
+      throw stageError("Loading the conversation failed", err);
+    }
+    const { snapshot, download } = extracted;
+
+    const sourceUrl = location.href.split("?")[0];
+    const title = X.conversationTitle(snapshot);
     const markdown = X.snapshotToMarkdown(snapshot, {
-      shareUrl: location.href.split("?")[0],
+      sourceUrl,
+      // A private chat has no author field; the reader is the owner.
+      authorFallback: extracted.surface === "chat" ? "You" : "Unknown",
     });
-    const filename = X.buildFilename(snapshot);
-    X.downloadMarkdown(markdown, filename);
+
+    let files;
+    try {
+      files = await CEFiles.collectFiles(snapshot, download, {
+        onProgress: (done, total, name) => setButtonState("exporting", `${done}/${total} ${name}`),
+      });
+    } catch (err) {
+      throw stageError("Collecting files failed", err);
+    }
+
+    let zip;
+    try {
+      zip = CEArchive.buildArchive({
+        markdown,
+        snapshot,
+        files,
+        meta: {
+          uuid: X.conversationUuid(snapshot),
+          title,
+          url: sourceUrl,
+          version: VERSION,
+        },
+      });
+    } catch (err) {
+      throw stageError("Building the archive failed", err);
+    }
+
+    const filename = X.buildZipName(snapshot);
+    X.downloadBlob(new Blob([zip], { type: "application/zip" }), filename);
+
+    const saved = files.filter((f) => f.status === "ok").length;
     return {
       filename,
-      title: X.conversationTitle(snapshot),
+      title,
       messages: snapshot.chat_messages.length,
+      files: saved,
+      missing: files.length - saved,
     };
   }
 
@@ -77,7 +100,7 @@
     if (!msg || typeof msg.type !== "string") return;
 
     if (msg.type === "ce:ping") {
-      sendResponse({ ok: true, uuid: X.parseShareUrl(location.href) });
+      sendResponse({ ok: true, ref: X.parseConversationRef(location.href) });
       return;
     }
 
@@ -97,7 +120,8 @@
     try {
       const result = await exportCurrentPage();
       setButtonState("done");
-      toast(`Saved ${result.filename}`, "ok");
+      const extra = result.missing ? ` (${result.missing} file(s) unavailable)` : "";
+      toast(`Saved ${result.filename} — ${result.files} file(s)${extra}`, "ok");
       return { ok: true, ...result };
     } catch (err) {
       setButtonState("error");
@@ -113,13 +137,13 @@
 
   function injectButton() {
     if (document.getElementById(BUTTON_ID)) return;
-    if (!X.parseShareUrl(location.href)) return;
+    if (!X.parseConversationRef(location.href)) return;
 
     const btn = document.createElement("button");
     btn.id = BUTTON_ID;
     btn.type = "button";
-    btn.textContent = "Export Markdown";
-    btn.title = "Download this conversation as a Markdown file";
+    btn.textContent = "Export ZIP";
+    btn.title = "Download this conversation and its files as a ZIP archive";
     Object.assign(btn.style, {
       position: "fixed",
       right: "20px",
@@ -149,17 +173,21 @@
   }
 
   const STATES = {
-    idle: { text: "Export Markdown", opacity: "1" },
+    idle: { text: "Export ZIP", opacity: "1" },
     exporting: { text: "Exporting…", opacity: "0.75" },
     done: { text: "Saved", opacity: "1" },
     error: { text: "Export failed", opacity: "1" },
   };
 
-  function setButtonState(name) {
+  function setButtonState(name, progress) {
     const btn = document.getElementById(BUTTON_ID);
     const s = STATES[name] || STATES.idle;
     if (!btn) return;
-    btn.textContent = s.text;
+    // A file name can be long; the button stays a fixed width so it does not
+    // reflow the page under the user's cursor while files stream in.
+    const text = progress ? `Files ${progress}` : s.text;
+    btn.textContent = text.length > 40 ? text.slice(0, 39) + "…" : text;
+    btn.title = progress ? `Collecting ${progress}` : btn.title;
     btn.style.opacity = s.opacity;
     btn.disabled = name === "exporting";
     btn.style.cursor = name === "exporting" ? "progress" : "pointer";

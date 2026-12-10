@@ -97,6 +97,30 @@ check('canonicalShareUrl strips www',
   'https://claude.ai/share/6e51f8b0-56b3-4160-a91d-ed8c6a319247');
 check('canonicalShareUrl null on bad input', X.canonicalShareUrl('https://example.com/share/x') === null);
 
+// Chat surface: same UUID syntax, different route.
+const CHAT_UUID = 'd28aace7-ffcc-4c44-a2ca-6032b9b8e4b8';
+check('parseChatUrl accepts a chat url',
+  X.parseChatUrl(`https://claude.ai/chat/${CHAT_UUID}`) === CHAT_UUID);
+check('parseChatUrl accepts trailing slash',
+  X.parseChatUrl(`https://claude.ai/chat/${CHAT_UUID}/`) === CHAT_UUID);
+check('parseChatUrl rejects a share url',
+  X.parseChatUrl(`https://claude.ai/share/${CHAT_UUID}`) === null);
+check('parseChatUrl rejects evil host',
+  X.parseChatUrl(`https://claude.ai.evil.com/chat/${CHAT_UUID}`) === null);
+check('canonicalChatUrl normalises www',
+  X.canonicalChatUrl(`https://www.claude.ai/chat/${CHAT_UUID}`) === `https://claude.ai/chat/${CHAT_UUID}`);
+
+// parseConversationRef tells the two surfaces apart; a bare UUID stays a share.
+check('ref: chat url is surface chat',
+  JSON.stringify(X.parseConversationRef(`https://claude.ai/chat/${CHAT_UUID}`)) ===
+  JSON.stringify({ uuid: CHAT_UUID, surface: 'chat' }));
+check('ref: share url is surface share',
+  JSON.stringify(X.parseConversationRef('https://claude.ai/share/6e51f8b0-56b3-4160-a91d-ed8c6a319247')) ===
+  JSON.stringify({ uuid: '6e51f8b0-56b3-4160-a91d-ed8c6a319247', surface: 'share' }));
+check('ref: bare uuid defaults to share',
+  X.parseConversationRef('6e51f8b0-56b3-4160-a91d-ed8c6a319247').surface === 'share');
+check('ref: unrelated url is null', X.parseConversationRef('https://example.com/chat/x') === null);
+
 // Demotion: message-internal headings must sit at h3+, code fences untouched.
 const outside = body.split('\n').filter((l) => /^#{1,2} /.test(l));
 check('only conversation/message headings at h1-h2',
