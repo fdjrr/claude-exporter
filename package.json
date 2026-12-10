@@ -4,7 +4,7 @@
   "private": true,
   "description": "Export a Claude.ai conversation and its attachments as one ZIP archive.",
   "scripts": {
-    "test": "node tests/run.js && node tests/files.test.js && node tests/archive.test.js"
+    "test": "node tests/run.js && node tests/files.test.js && node tests/archive.test.js && node tests/extract.test.js"
   },
   "license": "MIT"
 }

@@ -69,6 +69,21 @@
     }
   }
 
+  /**
+   * base64 → bytes. `atob` exists in the browser but not in Node < 16, and
+   * Node's Buffer is absent in the content script, so pick whichever is there.
+   */
+  function decodeBase64(data) {
+    const clean = String(data).replace(/\s+/g, '');
+    if (typeof atob === 'function') {
+      const bin = atob(clean);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    return new Uint8Array(Buffer.from(clean, 'base64'));
+  }
+
   function baseName(path) {
     const s = String(path || '');
     const cut = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
@@ -80,7 +95,7 @@
    * uploads and attachments are listed per message, artifacts are discovered in
    * document order, and duplicate `path`s are only downloaded once.
    */
-  function collectCandidates(snapshot) {
+  function collectCandidates(snapshot, options = {}) {
     const messages = Array.isArray(snapshot.chat_messages) ? snapshot.chat_messages : [];
     const seenPaths = new Set();
     const seenInline = new Set();
@@ -130,6 +145,24 @@
       }
     }
 
+    // Inline base64 images and PDFs never touch the network. They are already
+    // named by export-core's collectMedia, which the Markdown references, so
+    // the name is fixed here rather than run through safeName/uniqueName.
+    const collectMedia = options.collectMedia;
+    if (typeof collectMedia === 'function') {
+      for (const m of collectMedia(snapshot)) {
+        if (!m.block.source.data || typeof m.block.source.data !== 'string') continue;
+        out.push({
+          kind: m.kind,
+          name: m.name,
+          source: null,
+          type: 'base64',
+          data: m.block.source.data,
+          inline: null,
+        });
+      }
+    }
+
     return out;
   }
 
@@ -141,14 +174,18 @@
   async function collectFiles(snapshot, download, options = {}) {
     const concurrency = options.concurrency || 3;
     const onProgress = options.onProgress || (() => {});
-    const candidates = collectCandidates(snapshot);
+    const candidates = collectCandidates(snapshot, { collectMedia: options.collectMedia });
     const taken = new Set(['conversation.md', 'manifest.json']);
     const records = new Array(candidates.length);
     let done = 0;
 
     async function run(index) {
       const c = candidates[index];
-      const name = uniqueName(safeName(c.name, `${c.kind}-${index + 1}`), taken);
+      // Media names are already unique and are referenced verbatim in the
+      // Markdown; running them through safeName would break that link.
+      const name = c.type === 'base64'
+        ? c.name
+        : uniqueName(safeName(c.name, `${c.kind}-${index + 1}`), taken);
       taken.add(name);
       const record = {
         name,
@@ -160,7 +197,9 @@
         error: null,
       };
       try {
-        if (c.inline !== null) {
+        if (c.type === 'base64') {
+          record.bytes = decodeBase64(c.data);
+        } else if (c.inline !== null) {
           record.bytes = new TextEncoder().encode(c.inline);
         } else {
           record.bytes = await download(c.source);
@@ -187,7 +226,7 @@
     return records;
   }
 
-  const api = { safeName, uniqueName, collectCandidates, collectFiles };
+  const api = { safeName, uniqueName, collectCandidates, collectFiles, decodeBase64 };
 
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.CEFiles = api;

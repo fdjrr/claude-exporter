@@ -157,13 +157,20 @@ content script, with `credentials: 'include'`. There is no token handling, no
 HTML scraping, and no CORS problem — the browser's own Cloudflare cookie
 answers for us.
 
-Attachments come from three places, all already in that JSON:
+Attachments come from four places, all already in that JSON:
 
-| Source | Field |
-| --- | --- |
-| Your uploads | `msg.files[] → { file_name, path }` |
-| Inlined snippets | `msg.attachments[] → extracted_content` (no network call) |
-| Claude's output files | `tool_result.structured_content.path` |
+| Source | Field | Getting the bytes |
+| --- | --- | --- |
+| Your uploads | `msg.files[] → { file_name, path }` | HTTP (download route) |
+| Inlined snippets | `msg.attachments[] → extracted_content` | already text, no call |
+| Claude's output files | `tool_result.structured_content.path` | HTTP (download route) |
+| Pasted images and PDFs | `image` / `document` blocks with `source.type === 'base64'` | decoded locally |
+
+Base64 media is decoded in the tab and written straight into the archive as
+`files/message-<n>-<image|document>-<k>.<ext>`. The Markdown links to exactly
+that name, so the transcript never carries raw base64 and the file it points at
+is always there. A block with an `http(s)` source is inlined as a remote image
+instead, since there is nothing to save.
 
 The ZIP is built **in the content script**, not in the service worker — MV3
 service workers have no DOM and no easily-usable `Blob` download path here.
@@ -193,13 +200,14 @@ session.
 npm test
 ```
 
-That runs three suites, with no dependencies to install:
+That runs four suites, with no dependencies to install:
 
 | Suite | Covers |
 | --- | --- |
 | `tests/run.js` | Renderer against a real snapshot: message counts, cross-message tool pairing, reverse-order results, image blocks, fence safety, heading demotion, raw-HTML neutralisation, URL parsing for both surfaces. Writes `tests/output.md`. |
-| `tests/files.test.js` | All three attachment sources found; duplicate paths fetched once; `../` traversal and reserved names sanitised; a 404 marks one file `unavailable` without failing the run. |
+| `tests/files.test.js` | All four attachment sources found; duplicate paths fetched once; inline base64 decoded and named to match the Markdown; `../` traversal and reserved names sanitised; a 404 marks one file `unavailable` without failing the run. |
 | `tests/archive.test.js` | Manifest shape and deterministic ordering; ZIP entries flat under `files/`; unavailable files absent from the ZIP but present in the manifest; bytes round-trip through `unzipSync`. |
+| `tests/extract.test.js` | Both surfaces against a fake `fetch`: exact request URLs and query strings, credential posture, org resolution (first hit wins, per-conversation caching, fall-through when an org cannot see the chat), path encoding for file downloads, and the 401/403/404/5xx/non-JSON error mapping. |
 
 ---
 

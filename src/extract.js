@@ -72,10 +72,13 @@
 
   // ------------------------------------------------------------------- chat
 
-  let cachedOrg = null;
+  // Keyed by conversation uuid: a module-level "last org" would make the first
+  // chat in a tab answer for every later one, so a chat in a different org
+  // would silently 404. The map is small and per-tab, so it is not pruned.
+  const orgCache = new Map();
 
   async function resolveOrg(uuid) {
-    if (cachedOrg) return cachedOrg;
+    if (orgCache.has(uuid)) return orgCache.get(uuid);
     const orgs = await getJson('/api/organizations', 'Organizations');
     const list = Array.isArray(orgs) ? orgs : [];
     if (!list.length) throw new Error('No claude.ai organization found for this account.');
@@ -90,7 +93,7 @@
         { credentials: 'include', headers: { Accept: 'application/json' }, cache: 'no-store' },
       );
       if (res.ok) {
-        cachedOrg = id;
+        orgCache.set(uuid, id);
         return id;
       }
     }

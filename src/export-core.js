@@ -245,7 +245,103 @@
     return `**Artifact:** [${linkLabel(title)}](${url})`;
   }
 
-  function renderResultContent(block) {
+  // ------------------------------------------------------------ binary media
+
+  /**
+   * Images, PDFs and other binary attachments arrive either as a URL or as an
+   * inline base64 block:
+   *
+   *   { type: 'image',    source: { type: 'base64', media_type, data } }
+   *   { type: 'document', source: { type: 'base64', media_type, data } }
+   *
+   * Those bytes never touch the network, so they are saved straight to the
+   * archive instead. This module owns the naming because both the renderer and
+   * files.js have to agree on it exactly — the Markdown points at the name the
+   * archive uses.
+   */
+
+  const MEDIA_EXT = {
+    'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif',
+    'image/webp': 'webp', 'image/svg+xml': 'svg', 'image/bmp': 'bmp',
+    'image/tiff': 'tiff', 'image/avif': 'avif',
+    'application/pdf': 'pdf',
+    'text/plain': 'txt', 'text/csv': 'csv', 'text/markdown': 'md',
+    'application/json': 'json', 'application/zip': 'zip',
+  };
+
+  function mediaExt(mediaType) {
+    const mt = String(mediaType || '').split(';')[0].trim().toLowerCase();
+    if (MEDIA_EXT[mt]) return MEDIA_EXT[mt];
+    const sub = mt.split('/')[1];
+    return sub ? sub.replace(/[^a-z0-9]/g, '').slice(0, 8) || 'bin' : 'bin';
+  }
+
+  /** `message-3-image-1.png` — stable across re-exports of the same snapshot. */
+  function mediaName(msgIndex, kind, seq, mediaType) {
+    return `message-${msgIndex + 1}-${kind}-${seq}.${mediaExt(mediaType)}`;
+  }
+
+  /** True when a content block carries base64 bytes we can save. */
+  function isInlineMedia(b) {
+    if (!b || typeof b !== 'object') return false;
+    if (b.type !== 'image' && b.type !== 'document') return false;
+    return typeof b.source?.data === 'string' && b.source.data.length > 0;
+  }
+
+  /** Every content array a message can hide media in. */
+  function contentArrays(msg) {
+    const out = [];
+    if (Array.isArray(msg.content)) out.push(msg.content);
+    for (const b of Array.isArray(msg.content) ? msg.content : []) {
+      if (b && b.type === 'tool_result' && Array.isArray(b.content)) out.push(b.content);
+    }
+    return out;
+  }
+
+  /**
+   * Enumerate inline media in document order. Returns the same names the
+   * renderer emits, so `conversation.md` and `files/` always agree.
+   */
+  function collectMedia(snapshot) {
+    const messages = Array.isArray(snapshot.chat_messages) ? snapshot.chat_messages : [];
+    const out = [];
+    for (const [msgIndex, msg] of messages.entries()) {
+      const seqs = { image: 0, document: 0 };
+      for (const blocks of contentArrays(msg)) {
+        for (const b of blocks) {
+          if (!isInlineMedia(b)) continue;
+          const kind = b.type;
+          seqs[kind] += 1;
+          out.push({
+            name: mediaName(msgIndex, kind, seqs[kind], b.source.media_type),
+            kind,
+            mediaType: b.source.media_type || 'application/octet-stream',
+            block: b,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Markdown for one non-text content block. An HTTP-sourced image is inlined;
+   * a document with a URL is linked; inline base64 bytes are referenced by the
+   * name they were saved under; anything else keeps its JSON so nothing is
+   * silently dropped.
+   */
+  function renderBlock(b, mediaNames) {
+    const isDoc = b.type === 'document';
+    const label = isDoc ? 'Document' : 'Image';
+    const src = safeUrl(b.source?.url || b.url);
+    if (src) return isDoc ? `[${label}](${src})` : `![](${src})`;
+    const name = mediaNames ? mediaNames.get(b) : null;
+    return name
+      ? `[${label}: \`${name}\`](files/${encodeURIComponent(name)})`
+      : `_(${isDoc ? 'document' : 'image'} attachment)_`;
+  }
+
+  function renderResultContent(block, mediaNames) {
     const c = block.content;
 
     if (typeof c === 'string') {
@@ -256,13 +352,7 @@
       const pieces = c.map((x) => {
         if (!x || typeof x !== 'object') return fence(String(x));
         if (x.type === 'text') return fence(x.text || '');
-        if (x.type === 'image') {
-          // Anthropic-style `{source:{url}}`, plain `{url}` and inline
-          // `{source:{data}}` all occur. Only http(s) sources render as an
-          // image; base64 data has no URL to inline into Markdown.
-          const src = safeUrl(x.source?.url || x.url);
-          return src ? `![](${src})` : '_(image attachment)_';
-        }
+        if (x.type === 'image' || x.type === 'document') return renderBlock(x, mediaNames);
         return jsonBlock(x);
       });
       return pieces.filter(Boolean).join('\n\n');
@@ -272,7 +362,7 @@
     return '_(empty result)_';
   }
 
-  function renderToolCall(use, result) {
+  function renderToolCall(use, result, mediaNames) {
     const lines = ['<details>', `<summary>Tool call: <code>${escapeInline(use.name || 'tool')}</code></summary>`, ''];
 
     const artifact = artifactLine(use) || (result ? artifactLine(result) : '');
@@ -284,7 +374,7 @@
 
     if (result) {
       const err = result.is_error ? ' (error)' : '';
-      lines.push(`**Result${err}**`, '', renderResultContent(result), '');
+      lines.push(`**Result${err}**`, '', renderResultContent(result, mediaNames), '');
     } else {
       lines.push('_(no result captured)_', '');
     }
@@ -293,12 +383,12 @@
     return lines.join('\n');
   }
 
-  function renderStandaloneResult(result) {
+  function renderStandaloneResult(result, mediaNames) {
     const lines = ['<details>', `<summary>Tool result: <code>${escapeInline(result.name || 'tool')}</code></summary>`, ''];
     const artifact = artifactLine(result);
     if (artifact) lines.push(artifact, '');
     const err = result.is_error ? ' (error)' : '';
-    lines.push(`**Result${err}**`, '', renderResultContent(result), '', '</details>');
+    lines.push(`**Result${err}**`, '', renderResultContent(result, mediaNames), '', '</details>');
     return lines.join('\n');
   }
 
@@ -453,6 +543,9 @@
     }
     const resultsById = context.resultsById || new Map();
     const consumed = context.consumed || new Set();
+    // Block object → archive filename, built once per conversation so the
+    // Markdown references exactly the names files.js will write.
+    const mediaNames = context.mediaNames || new Map();
 
     for (const b of blocks) {
       if (!b || typeof b !== 'object') continue;
@@ -473,13 +566,18 @@
             ? undefined
             : sameMessageResults.get(b.id) || resultsById.get(b.id);
           if (result) consumed.add(b.id);
-          out.push(renderToolCall(b, result), '');
+          out.push(renderToolCall(b, result, mediaNames), '');
           break;
         }
         case 'tool_result':
           if (b.tool_use_id && consumed.has(b.tool_use_id)) break;
           if (b.tool_use_id) consumed.add(b.tool_use_id);
-          out.push(renderStandaloneResult(b), '');
+          out.push(renderStandaloneResult(b, mediaNames), '');
+          break;
+        case 'image':
+        case 'document':
+          // A screenshot or PDF pasted into the turn itself, outside any tool.
+          out.push(renderBlock(b, mediaNames), '');
           break;
         default:
           out.push(
@@ -563,9 +661,14 @@
         }
       }
     }
+    // Inline images/PDFs are saved by files.js under these exact names; the
+    // Markdown has to point at the same strings.
+    const mediaNames = new Map();
+    for (const m of collectMedia(snapshot)) mediaNames.set(m.block, m.name);
+
     const consumed = new Set();
     const body = messages
-      .map((m) => renderMessage(m, { resultsById, consumed }))
+      .map((m) => renderMessage(m, { resultsById, consumed, mediaNames }))
       .filter(Boolean)
       .join('\n\n---\n\n');
 
@@ -611,6 +714,8 @@
   api.slugify = slugify;
   api.demoteHeadings = demoteHeadings;
   api.sanitizeProse = sanitizeProse;
+  api.collectMedia = collectMedia;
+  api.mediaExt = mediaExt;
 
   root.ClaudeExporter = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

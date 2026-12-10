@@ -1,4 +1,6 @@
+require('../src/export-core.js');
 const F = require('../src/files.js');
+const X = globalThis.ClaudeExporter;
 
 const fails = [];
 const check = (name, cond) => { if (!cond) fails.push(name); };
@@ -110,6 +112,30 @@ check('uniqueName dedupes twice',
   check('inline never hit the network', !fetched.includes(null));
 
   // Reserved top-level names must never be handed to an attachment.
+  // Inline media: decoded from base64, named exactly as the Markdown says,
+  // and never fetched over the network.
+  {
+    const b64 = 'aGVsbG8='; // "hello"
+    const mediaSnap = {
+      chat_messages: [{
+        sender: 'human',
+        content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64 } }],
+      }],
+    };
+    const fetchedBefore = fetched.length;
+    const recs = await F.collectFiles(mediaSnap, async () => { throw new Error('no fetch'); },
+      { collectMedia: X.collectMedia });
+    const img = recs.find((r) => r.kind === 'image');
+
+    check('media: base64 block becomes a file', !!img && img.status === 'ok');
+    check('media: name matches the markdown reference', img.path === 'files/message-1-image-1.png');
+    check('media: decoded to real bytes',
+      img.bytes.length === 5 && new TextDecoder().decode(img.bytes) === 'hello');
+    check('media: never hit the network', fetched.length === fetchedBefore);
+    check('decodeBase64 handles whitespace',
+      F.decodeBase64('aGVs\nbG8=').length === 5);
+  }
+
   const clash = await F.collectFiles(
     { chat_messages: [{ content: [], attachments: [
       { file_name: 'conversation.md', extracted_content: 'x' },

@@ -90,8 +90,43 @@ check('output is emoji-free', !/\p{Extended_Pictographic}/u.test(body));
     withImg([{ type: 'image', source: { url: 'https://x/a.png' } }]).includes('![](https://x/a.png)'));
   check('image: bare url inlines',
     withImg([{ type: 'image', url: 'https://x/b.png' }]).includes('![](https://x/b.png)'));
-  check('image: inline base64 falls back to placeholder',
-    withImg([{ type: 'image', source: { data: 'AAAA' } }]).includes('_(image attachment)_'));
+  // Inline bytes are saved to the archive now, so the Markdown names the file.
+  check('image: inline base64 is referenced by name',
+    withImg([{ type: 'image', source: { data: 'AAAA' } }]).includes('](files/message-1-image-1.'));
+}
+
+// Inline media: images and documents become archive entries, named in the
+// Markdown exactly as files.js will write them.
+{
+  const b64 = 'iVBORw0KGgo=';
+  const snap = {
+    snapshot_name: 'media',
+    chat_messages: [
+      { sender: 'human', created_at: '2026-01-01T00:00:00Z', content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64 } },
+        { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } },
+      ] },
+      { sender: 'assistant', created_at: '2026-01-01T00:00:01Z', content: [
+        { type: 'tool_use', id: 't1', name: 'shot', input: {} },
+        { type: 'tool_result', tool_use_id: 't1', content: [
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } },
+        ] },
+      ] },
+    ],
+  };
+  const media = X.collectMedia(snap);
+  check('media: images and documents enumerated', media.length === 3);
+  check('media: names carry the right extension',
+    media[0].name === 'message-1-image-1.png' &&
+    media[1].name === 'message-1-document-1.pdf' &&
+    media[2].name === 'message-2-image-1.jpg');
+  check('media: unknown types fall back to a sane extension',
+    X.mediaExt('application/x-thing') === 'xthing' && X.mediaExt('') === 'bin');
+
+  const md2 = X.snapshotToMarkdown(snap);
+  check('media: markdown references every saved name',
+    media.every((m) => md2.includes(`](files/${m.name})`)));
+  check('media: no base64 leaks into the markdown', !md2.includes(b64));
 }
 
 // Canonical URL: www host is normalized so manifests/tab queries match.

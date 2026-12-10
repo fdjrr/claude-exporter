@@ -64,6 +64,7 @@
     let files;
     try {
       files = await CEFiles.collectFiles(snapshot, download, {
+        collectMedia: X.collectMedia,
         onProgress: (done, total, name) => setButtonState("exporting", `${done}/${total} ${name}`),
       });
     } catch (err) {
